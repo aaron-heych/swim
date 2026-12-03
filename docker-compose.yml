@@ -1,0 +1,78 @@
+# 游泳教练 SaaS - 全栈部署
+# PostgreSQL 16 (持久化) + FastAPI 后端 (MediaPipe + OpenCV) + Vue3/Element Plus 前端 (Nginx)
+# 开发模式：后端本地跑 (uvicorn --reload)、前端本地跑 (vite dev)，compose 只管 Postgres；
+# 生产模式：docker compose up -d 一键起三层。
+
+name: swim-saas
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: swim_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: swim_saas
+      TZ: Asia/Shanghai
+    ports:
+      - "5433:5432"
+    volumes:
+      - swim_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d swim_saas"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - swim_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: swim_backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/swim_saas
+      - DATABASE_URL_SYNC=postgresql://postgres:postgres@postgres:5432/swim_saas
+      - JWT_SECRET=change-me-in-production-please
+      - CORS_ORIGINS=http://localhost:5173,http://localhost:3000,http://localhost
+      - TZ=Asia/Shanghai
+      - UPLOAD_DIR=/app/data/uploads
+      - LANDMARKS_DIR=/app/data/landmarks
+      - REPORTS_DIR=/app/data/reports
+    ports:
+      - "8000:8000"
+    volumes:
+      - swim_backend_data:/app/data
+    command: >
+      sh -c "alembic upgrade head &&
+             python -m app.scripts.seed &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+    networks:
+      - swim_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: swim_frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "3000:80"
+    networks:
+      - swim_net
+
+volumes:
+  swim_pg_data:
+  swim_backend_data:
+
+networks:
+  swim_net:
+    driver: bridge

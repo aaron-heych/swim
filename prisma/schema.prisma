@@ -1,0 +1,542 @@
+// 游泳教练 SaaS - 全量数据模型
+// 五大模块：教学课程管理 / 安全合规 / 学员档案家校沟通 / 销售CRM / 排课场馆协同 + 视频分析
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============ 基础：用户 / 场馆 / 泳道 ============
+
+enum Role {
+  ADMIN        // 平台/总部管理员
+  HEAD_COACH   // 资深教练（可维护标准模板）
+  COACH        // 一线教练
+  LIFEGUARD    // 救生员
+  STAFF        // 场馆 staff
+}
+
+model User {
+  id           String   @id @default(cuid())
+  phone        String   @unique
+  passwordHash String
+  name         String
+  role         Role     @default(COACH)
+  avatarUrl    String?
+  venueId      String?
+  venue        Venue?   @relation(fields: [venueId], references: [id])
+  // 证照
+  certifications Certification[]
+  // 教学
+  templatesAuthored  CourseTemplate[]   @relation("TemplateAuthor")
+  enrollmentsCoach   Enrollment[]       @relation("EnrollmentCoach")
+  lessons            Lesson[]           @relation("LessonCoach")
+  // 安全
+  safetyChecklists   SafetyChecklist[]
+  lifeguardOnDuty    LifeguardDutyRecord[]
+  emergencies        Emergency[]        @relation("EmergencyReporter")
+  // 沟通
+  communications     Communication[]   @relation("CommCoach")
+  // 试课评估
+  trialAssessments   TrialAssessment[] @relation("TrialCoach")
+  // CRM
+  leads              Lead[]            @relation("LeadOwner")
+  // 系统
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model Venue {
+  id          String   @id @default(cuid())
+  name        String
+  address     String?
+  lanes       Lane[]
+  users       User[]
+  equipment   Equipment[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Lane {
+  id        String   @id @default(cuid())
+  venueId   String
+  venue     Venue    @relation(fields: [venueId], references: [id])
+  name      String   // "1号泳道"
+  length    Int      @default(25)
+  lessons   Lesson[]
+  createdAt DateTime @default(now())
+}
+
+// ============ 模块一：教学与课程管理 ============
+// 设计要点："乐高式"课程包：CourseTemplate 由 TemplateLesson 组成，
+// TemplateLesson 由 TemplateSegment（热身/主项/游戏/放松等环节块）组成。
+// 标准模板由 HEAD_COACH/ADMIN 维护，核心目标与安全节点不可删改；
+// 一线教练引用后生成 Enrollment（实例化），可拖拽替换单个环节。
+
+enum Stroke {
+  WATER_ADAPT  // 怕水适应
+  BREASTSTROKE // 蛙泳
+  FREESTYLE    // 自由泳
+  BACKSTROKE   // 仰泳
+  BUTTERFLY    // 蝶泳
+  MIXED        // 混合/四式精进
+}
+
+enum SegmentType {
+  WARMUP    // 热身
+  MAIN      // 主项练习
+  DRILL     // 技术分解练习
+  GAME      // 游戏/竞赛
+  RELAX     // 放松
+  SUMMARY   // 总结
+  SAFETY    // 安全节点（不可删改）
+  BREATHING // 呼吸强化
+  KICK      // 腿部专项
+  ARM       // 手臂专项
+}
+
+enum TemplateVisibility {
+  PUBLIC   // 平台标准库
+  PRIVATE  // 教练私有
+}
+
+model CourseTemplate {
+  id            String             @id @default(cuid())
+  name          String             // "零基础蛙泳10天包"
+  stroke        Stroke
+  level         Int                // 1-10 分级（参考香港泳天十级）
+  totalLessons  Int                // 10
+  goal          String             // 完成目标
+  description   String?
+  visibility    TemplateVisibility @default(PUBLIC)
+  isStandard    Boolean            @default(false) // 标准模板：安全节点不可删改
+  authorId      String
+  author        User               @relation("TemplateAuthor", fields: [authorId], references: [id])
+  lessons       TemplateLesson[]
+  enrollments   Enrollment[]
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+}
+
+model TemplateLesson {
+  id          String           @id @default(cuid())
+  templateId  String
+  template    CourseTemplate   @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  order       Int              // 第几节课 1..N
+  title       String           // "第1天：水中适应与憋气"
+  objective   String?          // 本节课目标
+  segments    TemplateSegment[]
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+}
+
+model TemplateSegment {
+  id              String         @id @default(cuid())
+  templateLessonId String
+  templateLesson  TemplateLesson @relation(fields: [templateLessonId], references: [id], onDelete: Cascade)
+  type            SegmentType
+  name            String         // "水中行走游戏"
+  content         String?        // 详细说明
+  durationMin     Int?           // 建议时长
+  isCore          Boolean        @default(false) // 核心环节/安全节点：引用后不可删
+  order           Int
+  createdAt       DateTime       @default(now())
+}
+
+// ============ 报名实例化 ============
+
+enum ClassType {
+  PRIVATE // 私教 1:1
+  SMALL   // 小班
+  LONG    // 长训
+}
+
+enum EnrollmentStatus {
+  ACTIVE
+  PAUSED
+  COMPLETED
+  EXPIRED
+  REFUNDED
+}
+
+model Enrollment {
+  id             String           @id @default(cuid())
+  studentId      String
+  student        Student          @relation(fields: [studentId], references: [id])
+  templateId     String
+  template       CourseTemplate   @relation(fields: [templateId], references: [id])
+  coachId        String
+  coach          User             @relation("EnrollmentCoach", fields: [coachId], references: [id])
+  classType      ClassType        @default(PRIVATE)
+  totalLessons   Int              // 购买课时数
+  usedLessons    Int              @default(0)
+  priceCents     Int              // 实付金额（分）
+  validFrom      DateTime
+  validUntil     DateTime?
+  status         EnrollmentStatus @default(ACTIVE)
+  lessons        Lesson[]
+  leaveRequests  LeaveRequest[]
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+}
+
+// ============ 实际排课与课时教案 ============
+
+enum LessonStatus {
+  SCHEDULED  // 已排课
+  CONFIRMED  // 已确认（学员预约）
+  ONGOING    // 上课中
+  COMPLETED  // 已完成
+  CANCELLED  // 取消
+  NO_SHOW    // 缺勤
+}
+
+model Lesson {
+  id            String       @id @default(cuid())
+  enrollmentId  String
+  enrollment    Enrollment   @relation(fields: [enrollmentId], references: [id])
+  coachId       String
+  coach         User         @relation("LessonCoach", fields: [coachId], references: [id])
+  laneId        String?
+  lane          Lane?        @relation(fields: [laneId], references: [id])
+  order         Int          // 第几节课
+  startAt       DateTime
+  endAt         DateTime
+  status        LessonStatus @default(SCHEDULED)
+  // 实际环节（从模板复制，教练可拖拽替换）
+  segments      LessonSegment[]
+  // 签到
+  attendances   Attendance[]
+  // 课前安全检查
+  safetyChecklist SafetyChecklist?
+  // 课后教案记录 + 评价
+  record        LessonRecord?
+  // 成长档案产出
+  growthRecords GrowthRecord[]
+  // 视频
+  videos        Video[]
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+}
+
+model LessonSegment {
+  id          String     @id @default(cuid())
+  lessonId    String
+  lesson      Lesson     @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  type        SegmentType
+  name        String
+  content     String?
+  durationMin Int?
+  order       Int
+  // 教练课后填写：实际完成情况
+  done        Boolean    @default(false)
+  note        String?
+  createdAt   DateTime   @default(now())
+}
+
+// ============ 签到 / 出勤 ============
+
+enum AttendanceStatus {
+  PRESENT   // 出勤
+  LATE      // 迟到
+  ABSENT    // 缺勤
+  LEAVE     // 请假
+  SIGNED_IN  // 已签到打卡
+  SIGNED_OUT // 已签退
+}
+
+model Attendance {
+  id        String          @id @default(cuid())
+  lessonId  String
+  lesson    Lesson          @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  studentId String
+  student   Student         @relation(fields: [studentId], references: [id])
+  status    AttendanceStatus @default(PRESENT)
+  signInAt  DateTime?
+  signOutAt DateTime?
+  note      String?
+  createdAt DateTime        @default(now())
+}
+
+model LeaveRequest {
+  id           String   @id @default(cuid())
+  enrollmentId String
+  enrollment   Enrollment @relation(fields: [enrollmentId], references: [id])
+  studentId    String
+  student      Student  @relation("LeaveStudent", fields: [studentId], references: [id])
+  lessonId     String?
+  reason       String
+  requestedAt  DateTime @default(now())
+  status       String   @default("PENDING") // PENDING/APPROVED/REJECTED
+  handledBy    String?
+  handledAt    DateTime?
+  makeupLessonId String? // 补课安排
+}
+
+// ============ 课后教案记录 + 评价 ============
+
+model LessonRecord {
+  id            String   @id @default(cuid())
+  lessonId      String   @unique
+  lesson        Lesson   @relation(fields: [lessonId], references: [id])
+  // 结构化教案
+  warmupNote    String?
+  mainNote      String?
+  gameNote      String?
+  relaxNote     String?
+  summaryNote   String?
+  // 评价
+  rating        Int?     // 1-5
+  evaluation    String?  // 教练评价
+  homework      String?  // 课后希望/作业
+  // 评估数据
+  metrics       Json?    // {fiftyMeterTime, glideDistance, ...}
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+// ============ 试课评估工具 ============
+
+model TrialAssessment {
+  id            String   @id @default(cuid())
+  studentId     String
+  student       Student  @relation(fields: [studentId], references: [id])
+  coachId       String
+  coach         User     @relation("TrialCoach", fields: [coachId], references: [id])
+  // 评估维度 1-5
+  waterComfort  Int      // 水性
+  courage       Int      // 胆量
+  coordination  Int      // 协调性
+  compliance    Int      // 指令听从度
+  suggestion    String?  // 自动生成的分班建议
+  quoteCents     Int?     // 报价方案
+  recommendedClassType ClassType?
+  note          String?
+  createdAt      DateTime @default(now())
+}
+
+// ============ 模块二：安全与合规 ============
+
+model SafetyChecklist {
+  id            String   @id @default(cuid())
+  lessonId      String   @unique
+  lesson        Lesson   @relation(fields: [lessonId], references: [id])
+  coachId       String
+  coach         User     @relation(fields: [coachId], references: [id])
+  waterQuality  Boolean  @default(false) // 水质
+  waterTemp     Boolean  @default(false) // 水温
+  rescueEquip   Boolean  @default(false) // 救生器材位置
+  healthCheck   Boolean  @default(false) // 学员健康状况问询
+  floatGear     Boolean  @default(false) // 浮具检查
+  checkedAt     DateTime?
+  note          String?
+  createdAt     DateTime @default(now())
+}
+
+model Certification {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        String   // 救生员证/教练员证/急救证
+  number      String
+  issuedAt    DateTime
+  expireAt    DateTime
+  imageUrl    String?
+  createdAt   DateTime @default(now())
+}
+
+model LifeguardDutyRecord {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  venueId   String?
+  onDutyAt  DateTime
+  offDutyAt DateTime?
+  note      String?
+  createdAt DateTime @default(now())
+}
+
+model Emergency {
+  id          String   @id @default(cuid())
+  lessonId    String?
+  reporterId  String
+  reporter    User     @relation("EmergencyReporter", fields: [reporterId], references: [id])
+  type        String   // CRAMP/CHOKING/OTHER
+  description String
+  handledAt   DateTime?
+  resolution  String?
+  createdAt   DateTime @default(now())
+}
+
+// ============ 模块三：学员档案与家校沟通 ============
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+}
+
+model Student {
+  id            String   @id @default(cuid())
+  name          String
+  gender        Gender?
+  birthDate     DateTime?
+  phone         String?
+  // 家长
+  guardianName  String?
+  guardianPhone String?
+  guardianRelation String? // 父/母/其他
+  // 基础信息
+  height        Float?
+  weight        Float?
+  note          String?
+  // 关联
+  enrollments     Enrollment[]
+  attendances     Attendance[]
+  leaveRequests   LeaveRequest[] @relation("LeaveStudent")
+  trialAssessments TrialAssessment[]
+  growthRecords   GrowthRecord[]
+  communications  Communication[] @relation("CommStudent")
+  videos          Video[]         @relation("VideoStudent")
+  // CRM
+  lead            Lead?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model GrowthRecord {
+  id        String   @id @default(cuid())
+  studentId String
+  student   Student  @relation(fields: [studentId], references: [id])
+  lessonId  String?
+  lesson    Lesson?  @relation(fields: [lessonId], references: [id])
+  type      String   // PHOTO/VIDEO/METRIC
+  metricKey String?  // fiftyMeterTime
+  metricValue Float?
+  mediaUrl  String?
+  note      String?
+  recordedAt DateTime @default(now())
+  createdAt DateTime @default(now())
+}
+
+model Communication {
+  id        String   @id @default(cuid())
+  studentId String
+  student   Student  @relation("CommStudent", fields: [studentId], references: [id])
+  coachId   String
+  coach     User     @relation("CommCoach", fields: [coachId], references: [id])
+  direction String   // FROM_PARENT/FROM_COACH
+  content   String
+  createdAt DateTime @default(now())
+}
+
+// ============ 模块四：销售 CRM ============
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUOTED
+  WON
+  LOST
+}
+
+enum LeadSource {
+  DOUYIN
+  REFERRAL
+  GROUND
+  WECHAT
+  OTHER
+}
+
+model Lead {
+  id          String     @id @default(cuid())
+  studentId   String?    @unique // 成交后转为正式学员
+  student     Student?   @relation(fields: [studentId], references: [id])
+  ownerId     String
+  owner       User       @relation("LeadOwner", fields: [ownerId], references: [id])
+  name        String
+  phone       String
+  source      LeadSource @default(OTHER)
+  status      LeadStatus @default(NEW)
+  lostReason  String?
+  note        String?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+}
+
+model Poster {
+  id          String   @id @default(cuid())
+  coachId     String
+  studentId   String?
+  type        String   // PROGRESS/EVENT
+  title       String
+  content     String?
+  imageUrl    String?
+  qrcodeUrl   String?
+  scanCount   Int      @default(0)
+  createdAt   DateTime @default(now())
+}
+
+// ============ 模块五：排课与场馆协同 ============
+
+model Equipment {
+  id        String   @id @default(cuid())
+  venueId   String
+  venue     Venue    @relation(fields: [venueId], references: [id])
+  name      String   // 浮板/背漂/浮条
+  total     Int
+  available Int
+  loans     EquipmentLoan[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model EquipmentLoan {
+  id         String   @id @default(cuid())
+  equipmentId String
+  equipment  Equipment @relation(fields: [equipmentId], references: [id])
+  coachId    String?
+  lessonId   String?
+  quantity   Int
+  loanedAt   DateTime @default(now())
+  returnedAt DateTime?
+  note       String?
+}
+
+// ============ 视频分析模块 ============
+
+model Video {
+  id          String   @id @default(cuid())
+  studentId   String
+  student     Student  @relation("VideoStudent", fields: [studentId], references: [id])
+  lessonId    String?
+  lesson      Lesson?  @relation(fields: [lessonId], references: [id])
+  title       String
+  url         String   // 本地或 OSS
+  thumbnailUrl String?
+  durationSec Int?
+  // 教练修改意见
+  coachFeedback String?
+  // 标注
+  annotations VideoAnnotation[]
+  // 前后对比
+  compareVideoId String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model VideoAnnotation {
+  id        String   @id @default(cuid())
+  videoId   String
+  video     Video    @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  timeSec   Float    // 标注时间点
+  x         Float?   // 画布坐标 0-1
+  y         Float?
+  label     String   // "换气时机偏晚"
+  note      String?
+  createdAt DateTime @default(now())
+}
